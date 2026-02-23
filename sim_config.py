@@ -6,7 +6,7 @@ Models the full Haskell/K8s stack:
 """
 
 from dataclasses import dataclass, field
-from typing import List
+from typing import List, Optional
 
 
 @dataclass(frozen=True)
@@ -15,6 +15,7 @@ class RequestTier:
     name: str
     percentage: float       # 0.0-1.0, must sum to 1.0 across all tiers
     service_time_ms: float  # total service time (CPU + IO) for this tier
+    io_fraction: Optional[float] = None  # per-tier override; None = use global
 
 
 @dataclass(frozen=True)
@@ -42,6 +43,8 @@ class SimConfig:
     haskell_n: int = 1             # GHC RTS -N flag (capabilities)
     num_pods: int = 16             # number of pods behind LB
     target_cpu_utilization: float = 0.7  # target pod CPU utilization (0.0-1.0)
+    steal_overhead_ms: float = 0.01      # GHC work-stealing overhead per steal (ms)
+    context_switch_interval_ms: float = 20.0  # GHC -C flag: preempt green thread after this many ms
 
     # Load balancing (Istio gateway)
     lb_strategy: str = "LEAST_CONN"  # ROUND_ROBIN, RANDOM, LEAST_CONN

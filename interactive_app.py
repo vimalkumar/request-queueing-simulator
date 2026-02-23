@@ -10,6 +10,7 @@ Run with:  streamlit run interactive_app.py
 """
 
 import dataclasses
+import time
 from collections import OrderedDict
 
 import numpy as np
@@ -22,6 +23,7 @@ from sim_visualizations import (
     COLORS, create_architecture_diagram, create_cdf_chart,
     create_percentile_bars, create_histograms, create_request_waterfall,
     create_utilization_timeline, create_phase_gantt, create_comparison_chart,
+    create_live_snapshot, create_live_animation, create_request_flow,
 )
 
 # =============================================================================
@@ -110,7 +112,9 @@ with st.expander("What is this?", expanded=False):
       frees the capability for other threads. High IO fraction reduces the N=1 bottleneck.
     - **CFS limits throughput.** If Haskell -N > pod CPU cores, Linux CFS throttles the threads.
       Effective workers per pod = `min(N, floor(pod_cores))`.
-    - **Physical CPU overcommit** slows everything when total pod CPU > host cores.
+    - **Physical CPU contention is modeled dynamically.** Each host has a `simpy.Resource` with
+      `cores_per_host` slots. CPU phases acquire a core; IO phases release it. When all cores
+      are busy, requests wait (shown as "CFS Wait" in charts).
 
     Tune the parameters in the sidebar and explore the tabs to see the impact.
     """)
@@ -157,6 +161,7 @@ TIER_DEFAULT_PCTS = [50, 30, 10, 10, 0]
 
 tier_pcts = []
 tier_svcs = []
+tier_io_overrides = []  # None = use global, float = per-tier override
 used = 0
 
 for i in range(num_tiers):
@@ -168,10 +173,13 @@ for i in range(num_tiers):
     # Read current values from session state for the expander title
     cur_pct = st.session_state.get(f"tp_{i}_s", default_pct)
     cur_svc = st.session_state.get(f"ts_{i}_s", default_svc)
+    cur_io_str = st.session_state.get(f"tio_{i}", "")
     if is_last and num_tiers > 1:
         label = f"Tier {i+1} — {remaining}%/{cur_svc}ms"
     else:
         label = f"Tier {i+1} — {cur_pct}%/{cur_svc}ms"
+    if cur_io_str.strip():
+        label += f" IO:{cur_io_str}%"
 
     with st.sidebar.expander(label, expanded=False):
         if num_tiers == 1:
@@ -195,22 +203,51 @@ for i in range(num_tiers):
         )
         tier_svcs.append(svc)
 
+        # Per-tier IO fraction override (empty = use global)
+        io_str = st.text_input(
+            "IO % (empty = global)", value="", key=f"tio_{i}",
+            help="Override IO fraction for this tier (0-90). Leave empty to use the global IO fraction.",
+        )
+        io_str = io_str.strip()
+        if io_str:
+            try:
+                io_val = float(io_str)
+                io_val = max(0.0, min(90.0, io_val))
+                tier_io_overrides.append(io_val / 100.0)
+            except ValueError:
+                tier_io_overrides.append(None)
+        else:
+            tier_io_overrides.append(None)
+
 tiers = tuple(
-    RequestTier(f"Tier {i+1}", tier_pcts[i] / 100.0, float(tier_svcs[i]))
+    RequestTier(f"Tier {i+1}", tier_pcts[i] / 100.0, float(tier_svcs[i]),
+                io_fraction=tier_io_overrides[i])
     for i in range(num_tiers)
 )
 
 st.sidebar.markdown("---")
 st.sidebar.markdown("## IO Model")
-io_fraction = _slider_with_input(
-    "IO fraction", 0.0, 0.9, 0.6, step=0.05, key="io_frac",
-    help="Fraction of service time in IO. During IO, GHC releases the capability.",
-    fmt="%.2f",
+io_fraction_pct = _slider_with_input(
+    "IO fraction (%)", 0, 90, 60, step=5, key="io_frac",
+    help="Percentage of service time in IO. During IO, GHC releases the capability.",
 )
+io_fraction = io_fraction_pct / 100.0
 io_interleaves = _slider_with_input(
     "IO interleaves", 0, 10, 5, step=1, key="io_il",
     help="Number of IO phases interleaved between CPU phases. "
          "E.g. 5 = CPU→IO→CPU→IO→CPU→IO→CPU→IO→CPU→IO→CPU (6 CPU, 5 IO).",
+)
+steal_overhead = _slider_with_input(
+    "Steal overhead (ms)", 0.0, 1.0, 0.01, step=0.01, key="steal_oh",
+    help="GHC work-stealing overhead per steal operation. When a capability goes idle "
+         "and its queue is empty, it steals from another capability after this delay.",
+    fmt="%.2f",
+)
+context_switch_interval = _slider_with_input(
+    "Context switch (ms)", 0, 100, 20, step=5, key="cs_int",
+    help="GHC -C flag: preempt the running green thread after this many ms "
+         "so other threads on the same capability get a turn. "
+         "Set to 0 to disable preemption (old behaviour).",
 )
 
 st.sidebar.markdown("---")
@@ -226,6 +263,12 @@ pod_cpu_options = [c for c in [1, 2, 4, 8] if c <= cores_per_host]
 if not pod_cpu_options:
     pod_cpu_options = [cores_per_host]
 
+haskell_n_factor = _slider_with_input(
+    "Haskell N factor", 1, 8, 1, step=1, key="n_factor",
+    help="Multiplier for Haskell -N per pod.  N = factor x cores_per_pod. "
+         "Factor 1 = one capability per core (default). "
+         "Factor 2 = twice as many capabilities as cores, etc.",
+)
 target_cpu_utilization_pct = _slider_with_input(
     "Target CPU utilization (%)", 1, 100, 70, step=5, key="tcpu",
     help="Target pod CPU utilization (e.g. HPA target). At 70%, 30% of CPU is "
@@ -261,7 +304,7 @@ all_metrics = {}   # pod_cpu -> metrics
 
 for _pcpu in pod_cpu_options:
     _num_pods = max(1, int(total_physical_cores / _pcpu))
-    _haskell_n = max(1, _pcpu)
+    _haskell_n = max(1, _pcpu * haskell_n_factor)
     _cfg = SimConfig(
         tiers=tiers,
         io_fraction=io_fraction,
@@ -272,6 +315,8 @@ for _pcpu in pod_cpu_options:
         haskell_n=_haskell_n,
         num_pods=_num_pods,
         target_cpu_utilization=target_cpu_utilization,
+        steal_overhead_ms=steal_overhead,
+        context_switch_interval_ms=float(context_switch_interval),
         lb_strategy=lb_strategy,
         num_producers=num_producers,
         requests_per_producer=requests_per_producer,
@@ -326,6 +371,7 @@ for _pcpu in pod_cpu_options:
             "P95": f"{_m['p95']:.0f}ms",
             "P99": f"{_m['p99']:.0f}ms",
             "Mean Wait": f"{_m['mean_wait']:.1f}ms",
+            "CFS Wait": f"{_m.get('mean_cfs_wait', 0):.1f}ms",
         })
 
 if _table_rows:
@@ -340,9 +386,10 @@ if _table_rows:
 # Tabs
 # =============================================================================
 
-tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
+tab1, tab2, tab3, tab4, tab5, tab6, tab6b, tab7, tab8 = st.tabs([
     "Architecture", "Latency Analysis", "Request Waterfall",
-    "Resource Utilization", "Phase Gantt", "Comparison Mode", "Raw Data",
+    "Resource Utilization", "Phase Gantt", "Live View", "Request Flow",
+    "Comparison Mode", "Raw Data",
 ])
 
 
@@ -400,15 +447,18 @@ with tab2:
     # Phase breakdown
     st.markdown("### Time Breakdown by Phase")
     if metrics:
-        cpu_time = avg_svc * (1 - io_fraction) * config.max_overcommit
+        cpu_time = avg_svc * (1 - io_fraction) / target_cpu_utilization
         io_time = avg_svc * io_fraction
+        cfs_wait = metrics.get('mean_cfs_wait', 0)
         phase_data = pd.DataFrame([
             {"Phase": "CPU (effective)", "Time (ms)": f"{cpu_time:.1f}",
-             "Note": f"Includes {config.max_overcommit:.2f}x overcommit" if config.max_overcommit > 1 else "No overcommit"},
+             "Note": f"Scaled by 1/{target_cpu_utilization:.0%} target utilization"},
             {"Phase": "IO", "Time (ms)": f"{io_time:.1f}",
              "Note": "Worker released during IO"},
-            {"Phase": "Wait (queuing)", "Time (ms)": f"{metrics['mean_wait']:.1f}",
-             "Note": "Time waiting for a worker slot"},
+            {"Phase": "Wait (GHC cap)", "Time (ms)": f"{metrics['mean_wait']:.1f}",
+             "Note": "Time waiting for a GHC capability slot"},
+            {"Phase": "Wait (CFS)", "Time (ms)": f"{cfs_wait:.1f}",
+             "Note": "Time waiting for a physical CPU core on the host"},
             {"Phase": "Total (mean)", "Time (ms)": f"{metrics['mean']:.1f}",
              "Note": "End-to-end response time"},
         ])
@@ -530,9 +580,226 @@ with tab5:
         st.info("No records to display.")
 
 
-# -- TAB 6: Comparison Mode -----------------------------------------------------
+# -- TAB 6: Live View -----------------------------------------------------------
 
 with tab6:
+    st.markdown("### Animated Live View")
+    st.markdown(
+        "Watch requests flow through pods over time. "
+        "Use the **Play/Pause** button and the scrub slider on the chart.\n\n"
+        "- **CPU** (blue): executing code, holding a GHC cap + host core\n"
+        "- **IO (no core held)** (gray): doing async IO; cap and core are released\n"
+        "- **Wait (cap)** (orange): queued for a GHC capability\n"
+        "- **Wait (CFS)** (red): has a cap, waiting for a physical CPU core"
+    )
+
+    # Configuration selector
+    _live_labels = [
+        f"{pcpu}-core pod  |  {all_configs[pcpu].num_pods} pods  |  N={all_configs[pcpu].haskell_n}"
+        for pcpu in pod_cpu_options
+    ]
+    _live_sel_idx = 0
+    if len(pod_cpu_options) > 1:
+        _live_sel_idx = st.radio(
+            "Configuration", range(len(pod_cpu_options)),
+            format_func=lambda i: _live_labels[i],
+            horizontal=True, key="live_cfg",
+        )
+    _live_pcpu = pod_cpu_options[_live_sel_idx]
+    _live_config = all_configs[_live_pcpu]
+    _live_records = all_records[_live_pcpu]
+    _live_metrics = all_metrics[_live_pcpu]
+
+    st.caption(
+        f"**{_live_pcpu}-core pods** "
+        f"| {_live_config.num_pods} pods "
+        f"| N={_live_config.haskell_n} "
+        f"| {_live_config.effective_workers} effective workers/pod "
+        f"| overcommit: {_live_config.max_overcommit:.2f}x"
+    )
+
+    if _live_records:
+        num_frames = st.slider(
+            "Animation resolution (frames)", 50, 300, 150,
+            step=10, key="live_frames",
+            help="More frames = smoother animation but slower to build.",
+        )
+
+        with st.spinner("Building animation frames..."):
+            fig_anim = create_live_animation(_live_records, _live_config,
+                                             num_frames=num_frames)
+        st.plotly_chart(fig_anim, use_container_width=True)
+
+        # Manual scrub in expander for precise inspection
+        with st.expander("Manual Scrub (single snapshot)", expanded=False):
+            t_max = max(r.end_time for r in _live_records)
+            _step = max(1.0, float(t_max / 500))
+            _default_t = float(t_max * 0.5)
+            _sc, _nc = st.columns([68, 32])
+            _sc.slider(
+                "Simulation time (ms)", 0.0, float(t_max), _default_t,
+                step=_step, key="live_t_s",
+                on_change=_make_sync("live_t_s", "live_t_n"),
+            )
+            _nc.number_input(
+                "Simulation time (ms)", min_value=0.0, max_value=float(t_max),
+                value=_default_t, step=_step, key="live_t_n",
+                on_change=_make_sync("live_t_n", "live_t_s"),
+                label_visibility="collapsed",
+            )
+            t_cursor = st.session_state.get("live_t_s", _default_t)
+
+            fig_live = create_live_snapshot(_live_records, _live_config, t_cursor)
+            fig_live.update_layout(title_text=f"t = {t_cursor:.0f} ms")
+            st.plotly_chart(fig_live, use_container_width=True)
+
+            completed = [r for r in _live_records if r.end_time <= t_cursor]
+            in_flight = [r for r in _live_records
+                         if r.arrival_time <= t_cursor < r.end_time]
+            not_started = [r for r in _live_records if r.arrival_time > t_cursor]
+
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Completed", len(completed))
+            c2.metric("In-flight", len(in_flight))
+            c3.metric("Not started", len(not_started))
+            if completed:
+                avg_lat = sum(r.total_time for r in completed) / len(completed)
+                c4.metric("Mean latency", f"{avg_lat:.0f}ms")
+            else:
+                c4.metric("Mean latency", "\u2014")
+    else:
+        st.info("No records to display.")
+
+
+# -- TAB 6b: Request Flow (Sankey) -----------------------------------------------
+
+with tab6b:
+    st.markdown("### Request Flow Pipeline")
+    st.markdown(
+        "Top-to-bottom Sankey showing the full per-pod pipeline at a given instant. "
+        "Flow naturally thins at each layer — the drop-off reveals bottlenecks.\n\n"
+        "**Producers** → **Istio Gateway** → **Pod 0..K** → "
+        "**Haskell N caps** → **Pod CPU cores** → **Physical cores** → **Completed**\n\n"
+        "Requests *waiting for a cap* or *doing IO* stay at the Pod layer "
+        "(shown in the node label) and don't flow deeper."
+    )
+
+    # Configuration selector (same pattern as Live View)
+    _flow_labels = [
+        f"{pcpu}-core pod  |  {all_configs[pcpu].num_pods} pods  |  N={all_configs[pcpu].haskell_n}"
+        for pcpu in pod_cpu_options
+    ]
+    _flow_sel_idx = 0
+    if len(pod_cpu_options) > 1:
+        _flow_sel_idx = st.radio(
+            "Configuration", range(len(pod_cpu_options)),
+            format_func=lambda i: _flow_labels[i],
+            horizontal=True, key="flow_cfg",
+        )
+    _flow_pcpu = pod_cpu_options[_flow_sel_idx]
+    _flow_config = all_configs[_flow_pcpu]
+    _flow_records = all_records[_flow_pcpu]
+
+    _flow_max_pods = st.slider(
+        "Pods to show", 1, min(_flow_config.num_pods, 8),
+        min(_flow_config.num_pods, 5), key="flow_pods",
+    )
+
+    if _flow_records:
+        _flow_t_max = max(r.end_time for r in _flow_records)
+        _flow_num_steps = 150
+        _flow_step = max(1.0, float(_flow_t_max / _flow_num_steps))
+
+        # Initialise playback state
+        if "flow_playing" not in st.session_state:
+            st.session_state["flow_playing"] = False
+        if "flow_t_s" not in st.session_state:
+            st.session_state["flow_t_s"] = 0.0
+            st.session_state["flow_t_n"] = 0.0
+
+        # Auto-advance BEFORE widget instantiation (Streamlit requires
+        # session_state writes to happen before the keyed widget is created).
+        _flow_needs_rerun = False
+        if st.session_state["flow_playing"]:
+            _speed_mult = {"0.5x": 0.5, "1x": 1.0, "2x": 2.0, "4x": 4.0}.get(
+                st.session_state.get("flow_speed", "1x"), 1.0)
+            _cur = st.session_state.get("flow_t_s", 0.0)
+            _next_t = _cur + _flow_step * _speed_mult
+            if _next_t >= _flow_t_max:
+                st.session_state["flow_playing"] = False
+                st.session_state["flow_t_s"] = float(_flow_t_max)
+                st.session_state["flow_t_n"] = float(_flow_t_max)
+            else:
+                st.session_state["flow_t_s"] = _next_t
+                st.session_state["flow_t_n"] = _next_t
+            _flow_needs_rerun = True
+
+        # Play / Pause / Reset buttons
+        _bp, _bs, _br, _ = st.columns([1, 1, 1, 7])
+        with _bp:
+            if st.session_state["flow_playing"]:
+                if st.button("\u23f8 Pause", key="flow_pause"):
+                    st.session_state["flow_playing"] = False
+            else:
+                if st.button("\u25b6 Play", key="flow_play"):
+                    st.session_state["flow_playing"] = True
+                    st.rerun()
+        with _bs:
+            st.selectbox(
+                "Speed", ["0.5x", "1x", "2x", "4x"],
+                index=1, key="flow_speed", label_visibility="collapsed",
+            )
+        with _br:
+            if st.button("\u23ee Reset", key="flow_reset"):
+                st.session_state["flow_playing"] = False
+                st.session_state["flow_t_s"] = 0.0
+                st.session_state["flow_t_n"] = 0.0
+                st.rerun()
+
+        # Slider + number input
+        _fc, _fn = st.columns([68, 32])
+        _fc.slider(
+            "Simulation time (ms)", 0.0, float(_flow_t_max), 0.0,
+            step=_flow_step, key="flow_t_s",
+            on_change=_make_sync("flow_t_s", "flow_t_n"),
+        )
+        _fn.number_input(
+            "Simulation time (ms)", min_value=0.0, max_value=float(_flow_t_max),
+            value=0.0, step=_flow_step, key="flow_t_n",
+            on_change=_make_sync("flow_t_n", "flow_t_s"),
+            label_visibility="collapsed",
+        )
+        _flow_t = st.session_state.get("flow_t_s", 0.0)
+
+        fig_flow = create_request_flow(_flow_records, _flow_config, _flow_t,
+                                       max_pods=_flow_max_pods)
+        st.plotly_chart(fig_flow, use_container_width=True)
+
+        # Summary metrics
+        _f_completed = [r for r in _flow_records if r.end_time <= _flow_t]
+        _f_inflight = [r for r in _flow_records
+                       if r.arrival_time <= _flow_t < r.end_time]
+        fc1, fc2, fc3, fc4 = st.columns(4)
+        fc1.metric("Completed", len(_f_completed))
+        fc2.metric("In-flight", len(_f_inflight))
+        fc3.metric("Total requests", len(_flow_records))
+        if _f_completed:
+            _f_avg = sum(r.total_time for r in _f_completed) / len(_f_completed)
+            fc4.metric("Mean latency", f"{_f_avg:.0f}ms")
+        else:
+            fc4.metric("Mean latency", "\u2014")
+
+        # Schedule next frame after rendering
+        if _flow_needs_rerun:
+            time.sleep(0.12)
+            st.rerun()
+    else:
+        st.info("No records to display.")
+
+
+# -- TAB 7: Comparison Mode -----------------------------------------------------
+
+with tab7:
     st.markdown("""
     ### Sweep One Parameter
 
@@ -595,9 +862,9 @@ with tab6:
             st.dataframe(pd.DataFrame(comp_rows), width="stretch", hide_index=True)
 
 
-# -- TAB 7: Raw Data -----------------------------------------------------------
+# -- TAB 8: Raw Data -----------------------------------------------------------
 
-with tab7:
+with tab8:
     st.markdown("### Full Results")
 
     if metrics:
@@ -612,6 +879,7 @@ with tab7:
             f"{t.name} ({t.percentage:.0%} @ {t.service_time_ms:.0f}ms)" for t in config.tiers)},
         {"Parameter": "IO Fraction", "Value": f"{config.io_fraction:.0%}"},
         {"Parameter": "IO Interleaves", "Value": f"{config.io_interleaves} ({config.io_interleaves + 1} CPU, {config.io_interleaves} IO phases)"},
+        {"Parameter": "Steal Overhead", "Value": f"{config.steal_overhead_ms:.2f}ms"},
         {"Parameter": "Physical Hosts", "Value": f"{config.num_hosts} x {config.cores_per_host} cores = {config.total_physical_cores} total"},
         {"Parameter": "Pod CPU Cores", "Value": str(config.pod_cpu_cores)},
         {"Parameter": "Haskell -N", "Value": str(config.haskell_n)},
@@ -644,6 +912,47 @@ with tab7:
             })
     if tier_rows:
         st.dataframe(pd.DataFrame(tier_rows), width="stretch", hide_index=True)
+
+    # Copyable JSON with all settings + results
+    st.markdown("### JSON (copy-paste)")
+    import json
+    json_blob = {
+        "config": {
+            "tiers": [
+                {"name": t.name, "percentage": t.percentage,
+                 "service_time_ms": t.service_time_ms,
+                 "io_fraction": t.io_fraction}
+                for t in config.tiers
+            ],
+            "io_fraction": config.io_fraction,
+            "io_interleaves": config.io_interleaves,
+            "steal_overhead_ms": config.steal_overhead_ms,
+            "num_hosts": config.num_hosts,
+            "cores_per_host": config.cores_per_host,
+            "pod_cpu_cores": config.pod_cpu_cores,
+            "haskell_n": config.haskell_n,
+            "num_pods": config.num_pods,
+            "target_cpu_utilization": config.target_cpu_utilization,
+            "lb_strategy": config.lb_strategy,
+            "num_producers": config.num_producers,
+            "requests_per_producer": config.requests_per_producer,
+            "seed": config.seed,
+            "effective_workers": config.effective_workers,
+            "max_overcommit": config.max_overcommit,
+            "total_requests": config.total_requests,
+        },
+        "metrics": metrics if metrics else {},
+        "all_configs": {
+            str(pcpu): {
+                "cores_per_pod": pcpu,
+                "num_pods": all_configs[pcpu].num_pods,
+                "haskell_n": all_configs[pcpu].haskell_n,
+                "metrics": all_metrics[pcpu] if all_metrics[pcpu] else {},
+            }
+            for pcpu in pod_cpu_options
+        },
+    }
+    st.code(json.dumps(json_blob, indent=2), language="json")
 
 
 # =============================================================================

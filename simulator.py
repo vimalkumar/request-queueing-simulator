@@ -244,9 +244,10 @@ def plot_waterfall(results):
     fig, ax = plt.subplots(figsize=(16, 10))
 
     phase_colors = {
-        "wait": "#f39c12",
-        "cpu":  "#2980b9",
-        "io":   "#95a5a6",
+        "wait":     "#f39c12",
+        "cfs_wait": "#e74c3c",
+        "cpu":      "#2980b9",
+        "io":       "#95a5a6",
     }
 
     y_labels = []
@@ -270,7 +271,8 @@ def plot_waterfall(results):
 
     # Legend
     patches = [
-        mpatches.Patch(color="#f39c12", label="Wait (queued)"),
+        mpatches.Patch(color="#f39c12", label="Wait (cap)"),
+        mpatches.Patch(color="#e74c3c", label="Wait (CFS)"),
         mpatches.Patch(color="#2980b9", label="CPU"),
         mpatches.Patch(color="#95a5a6", label="IO"),
     ]
@@ -367,6 +369,7 @@ def print_summary_table(results):
         ("Max (ms)",           lambda d: f"{d['metrics']['max']:.1f}"),
         ("",                   None),
         ("Mean Wait (ms)",     lambda d: f"{d['metrics']['mean_wait']:.1f}"),
+        ("Mean CFS Wait (ms)", lambda d: f"{d['metrics'].get('mean_cfs_wait', 0):.1f}"),
         ("Mean CPU (ms)",      lambda d: f"{d['metrics']['mean_cpu']:.1f}"),
         ("Mean IO (ms)",       lambda d: f"{d['metrics']['mean_io']:.1f}"),
     ]

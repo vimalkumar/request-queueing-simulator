@@ -20,9 +20,10 @@ COLORS = [
 ]
 
 PHASE_COLORS = {
-    "wait": "#f39c12",  # orange
-    "cpu":  "#2980b9",  # blue
-    "io":   "#95a5a6",  # gray
+    "wait":     "#f39c12",  # orange
+    "cfs_wait": "#e74c3c",  # red
+    "cpu":      "#2980b9",  # blue
+    "io":       "#95a5a6",  # gray
 }
 
 
@@ -229,9 +230,10 @@ def create_histograms(
 # ---------------------------------------------------------------------------
 
 PHASE_LABELS = {
-    "wait": "Wait (cap)",
-    "cpu":  "CPU",
-    "io":   "IO",
+    "wait":     "Wait (cap)",
+    "cfs_wait": "Wait (CFS)",
+    "cpu":      "CPU",
+    "io":       "IO",
 }
 
 def create_request_waterfall(
@@ -342,7 +344,7 @@ def create_utilization_timeline(
                             cpu_active[ti] += 1
                         elif phase_type == "io":
                             io_active[ti] += 1
-                        elif phase_type == "wait":
+                        elif phase_type in ("wait", "cfs_wait"):
                             waiting[ti] += 1
 
         row = pod_id + 1
@@ -522,4 +524,492 @@ def create_comparison_chart(
         hovermode="x unified",
         legend=dict(orientation="h", yanchor="bottom", y=1.02),
     )
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# Live Snapshot
+# ---------------------------------------------------------------------------
+
+def create_live_snapshot(
+    records: List[RequestRecord],
+    config: SimConfig,
+    time_ms: float,
+) -> go.Figure:
+    """Per-pod stacked bar showing request states at a given time.
+
+    CPU = holding a GHC cap + host core, executing code.
+    IO (no core held) = doing async IO; cap and core are released.
+    Wait (cap) = queued for a GHC capability.
+    Wait (CFS) = has a cap, waiting for a physical CPU core.
+    """
+    if not records:
+        return go.Figure()
+
+    num_pods = config.num_pods
+    cap_wait_counts = [0] * num_pods
+    cfs_wait_counts = [0] * num_pods
+    cpu_counts = [0] * num_pods
+    io_counts = [0] * num_pods
+
+    for r in records:
+        if r.arrival_time > time_ms or r.end_time <= time_ms:
+            continue
+        pid = r.pod_id
+        if pid >= num_pods:
+            continue
+        phase_at_t = None
+        for ptype, ps, pe in r.phases:
+            if ps <= time_ms < pe:
+                phase_at_t = ptype
+                break
+        if phase_at_t == "wait":
+            cap_wait_counts[pid] += 1
+        elif phase_at_t == "cfs_wait":
+            cfs_wait_counts[pid] += 1
+        elif phase_at_t == "cpu":
+            cpu_counts[pid] += 1
+        elif phase_at_t == "io":
+            io_counts[pid] += 1
+
+    pod_labels = [f"Pod {i}" for i in range(num_pods)]
+
+    fig = go.Figure()
+    fig.add_trace(go.Bar(
+        name="CPU", x=pod_labels, y=cpu_counts,
+        marker_color="#2980b9",
+    ))
+    fig.add_trace(go.Bar(
+        name="IO (no core held)", x=pod_labels, y=io_counts,
+        marker_color="#95a5a6",
+    ))
+    fig.add_trace(go.Bar(
+        name="Wait (cap)", x=pod_labels, y=cap_wait_counts,
+        marker_color="#f39c12",
+    ))
+    fig.add_trace(go.Bar(
+        name="Wait (CFS)", x=pod_labels, y=cfs_wait_counts,
+        marker_color="#e74c3c",
+    ))
+    fig.add_hline(
+        y=config.effective_workers, line_dash="dash",
+        line_color="black", opacity=0.5,
+        annotation_text=f"caps={config.effective_workers}",
+    )
+    fig.update_layout(
+        barmode="stack",
+        yaxis_title="Requests",
+        height=350,
+        legend=dict(orientation="h", yanchor="bottom", y=1.02),
+        margin=dict(t=40, b=40),
+    )
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# Live Animation (animated playback with play/pause)
+# ---------------------------------------------------------------------------
+
+def create_request_flow(
+    records: List[RequestRecord],
+    config: SimConfig,
+    time_ms: float,
+    max_pods: int = 5,
+) -> go.Figure:
+    """Sankey diagram showing the full per-pod request pipeline at a point in time.
+
+    Layers (top to bottom):
+        Producers -> Istio Gateway -> Pod 0..K -> Haskell N caps -> Pod CPU -> Physical Cores -> Completed
+
+    Flow naturally thins at each stage: requests waiting for a cap or doing IO
+    don't flow to deeper layers, visually revealing bottlenecks.
+    """
+    if not records:
+        fig = go.Figure()
+        fig.add_annotation(text="No records", x=0.5, y=0.5,
+                           xref="paper", yref="paper", showarrow=False)
+        return fig
+
+    pods_shown = min(config.num_pods, max_pods)
+
+    # -- Count per-pod phase states at time_ms --
+    pod_wait = [0] * pods_shown
+    pod_cfs  = [0] * pods_shown
+    pod_cpu  = [0] * pods_shown
+    pod_io   = [0] * pods_shown
+    completed = 0
+    in_flight = 0
+
+    for r in records:
+        if r.end_time <= time_ms:
+            completed += 1
+            continue
+        if r.arrival_time > time_ms:
+            continue
+        in_flight += 1
+        pid = r.pod_id
+        if pid >= pods_shown:
+            continue
+        for ptype, ps, pe in r.phases:
+            if ps <= time_ms < pe:
+                if ptype == "wait":
+                    pod_wait[pid] += 1
+                elif ptype == "cfs_wait":
+                    pod_cfs[pid] += 1
+                elif ptype == "cpu":
+                    pod_cpu[pid] += 1
+                elif ptype == "io":
+                    pod_io[pid] += 1
+                break
+
+    # -- Node index helpers --
+    #   0: Producers
+    #   1: Istio LB
+    #   2 .. 2+P-1 : Pod nodes
+    #   2+P .. 2+2P-1 : Haskell cap nodes
+    #   2+2P .. 2+3P-1 : Pod CPU nodes
+    #   2+3P : Physical cluster
+    #   2+3P+1 : Completed
+    P = pods_shown
+    _pod = lambda i: 2 + i
+    _cap = lambda i: 2 + P + i
+    _cpu = lambda i: 2 + 2 * P + i
+    IDX_PHYS = 2 + 3 * P
+    IDX_DONE = 2 + 3 * P + 1
+    N = IDX_DONE + 1
+
+    labels = [""] * N
+    colors = [""] * N
+    # Plotly Sankey: x = horizontal position, y = vertical position (0=top).
+    # For a top-to-bottom pipeline: y = layer depth, x = horizontal pod spread.
+    node_x = [0.0] * N
+    node_y = [0.0] * N
+
+    # Layer 0 — Producers
+    labels[0] = f"{config.num_producers} Producers ({in_flight} in-flight)"
+    colors[0] = "#fff3cd"
+    node_x[0] = 0.5
+    node_y[0] = 0.001
+
+    # Layer 1 — Istio Gateway
+    labels[1] = "Istio Gateway"
+    colors[1] = "#d1ecf1"
+    node_x[1] = 0.5
+    node_y[1] = 0.12
+
+    # Horizontal spread for per-pod columns
+    if pods_shown > 1:
+        spread = [0.05 + i * 0.90 / (pods_shown - 1) for i in range(pods_shown)]
+    else:
+        spread = [0.5]
+
+    # Layer 2 — Pods
+    for i in range(P):
+        active = pod_wait[i] + pod_cfs[i] + pod_cpu[i] + pod_io[i]
+        parts = []
+        if pod_wait[i]:
+            parts.append(f"{pod_wait[i]} wait")
+        if pod_io[i]:
+            parts.append(f"{pod_io[i]} IO")
+        extra = f" ({', '.join(parts)})" if parts else ""
+        labels[_pod(i)] = f"Pod {i}: {active} reqs{extra}"
+        colors[_pod(i)] = "#e8e8e8"
+        node_x[_pod(i)] = spread[i]
+        node_y[_pod(i)] = 0.28
+
+    # Layer 3 — Haskell capabilities
+    for i in range(P):
+        held = pod_cfs[i] + pod_cpu[i]
+        cfs_str = f", {pod_cfs[i]} CFS wait" if pod_cfs[i] else ""
+        labels[_cap(i)] = f"N={config.haskell_n} caps ({held} held{cfs_str})"
+        colors[_cap(i)] = "#d4edda"
+        node_x[_cap(i)] = spread[i]
+        node_y[_cap(i)] = 0.44
+
+    # Layer 4 — Pod CPU cores
+    for i in range(P):
+        labels[_cpu(i)] = f"{config.pod_cpu_cores:.0g} CPU ({pod_cpu[i]} busy)"
+        colors[_cpu(i)] = "#cce5ff"
+        node_x[_cpu(i)] = spread[i]
+        node_y[_cpu(i)] = 0.60
+
+    # Layer 5 — Physical cluster
+    total_on_cpu = sum(pod_cpu)
+    total_phys = config.total_physical_cores
+    labels[IDX_PHYS] = (
+        f"Physical: {total_on_cpu}/{total_phys} cores busy "
+        f"({config.num_hosts}h x {config.cores_per_host}c)"
+    )
+    colors[IDX_PHYS] = "#f5c6cb"
+    node_x[IDX_PHYS] = 0.5
+    node_y[IDX_PHYS] = 0.78
+
+    # Layer 6 — Completed
+    labels[IDX_DONE] = f"Completed: {completed}"
+    colors[IDX_DONE] = "#27ae60"
+    node_x[IDX_DONE] = 0.5
+    node_y[IDX_DONE] = 0.999
+
+    # -- Links --
+    sources: List[int] = []
+    targets: List[int] = []
+    values: List[float] = []
+    link_colors: List[str] = []
+
+    def _add(s: int, t: int, v: float, c: str) -> None:
+        if v > 0:
+            sources.append(s)
+            targets.append(t)
+            values.append(v)
+            link_colors.append(c)
+
+    # Producers → Istio
+    _add(0, 1, in_flight, "rgba(255,243,205,0.6)")
+
+    # Istio → each Pod (all active requests at that pod)
+    for i in range(P):
+        pod_total = pod_wait[i] + pod_cfs[i] + pod_cpu[i] + pod_io[i]
+        _add(1, _pod(i), pod_total, "rgba(209,236,241,0.6)")
+
+    # Pod → Haskell caps (requests that acquired a cap: cfs_wait + cpu)
+    for i in range(P):
+        _add(_pod(i), _cap(i), pod_cfs[i] + pod_cpu[i], "rgba(212,237,218,0.6)")
+
+    # Haskell caps → Pod CPU (requests on CPU — have cap AND core)
+    for i in range(P):
+        _add(_cap(i), _cpu(i), pod_cpu[i], "rgba(204,229,255,0.6)")
+
+    # Pod CPU → Physical cluster
+    for i in range(P):
+        _add(_cpu(i), IDX_PHYS, pod_cpu[i], "rgba(245,198,203,0.5)")
+
+    # Physical → Completed
+    _add(IDX_PHYS, IDX_DONE, completed, "rgba(39,174,96,0.4)")
+
+    # Fallback: ensure at least one link so the diagram renders
+    if not sources:
+        sources, targets, values, link_colors = [0], [1], [1], ["rgba(200,200,200,0.3)"]
+
+    fig = go.Figure(go.Sankey(
+        arrangement="snap",
+        node=dict(
+            pad=20,
+            thickness=18,
+            label=labels,
+            color=colors,
+            x=node_x,
+            y=node_y,
+        ),
+        link=dict(
+            source=sources,
+            target=targets,
+            value=values,
+            color=link_colors,
+        ),
+    ))
+
+    fig.update_layout(
+        height=800,
+        margin=dict(l=20, r=20, t=50, b=20),
+        font=dict(size=11),
+        annotations=[dict(
+            text=f"t = {time_ms:.0f} ms",
+            xref="paper", yref="paper",
+            x=0.01, y=1.05, showarrow=False,
+            font=dict(size=14, color="#333"),
+        )],
+    )
+
+    return fig
+
+
+def create_live_animation(
+    records: List[RequestRecord],
+    config: SimConfig,
+    num_frames: int = 150,
+) -> go.Figure:
+    """
+    Animated per-pod stacked bar chart showing request states over time.
+
+    Uses Plotly animation frames with built-in play/pause buttons and a
+    scrub slider. Pre-computes numpy arrays for fast vectorized lookups.
+    """
+    if not records:
+        return go.Figure()
+
+    num_pods = config.num_pods
+    pod_labels = [f"Pod {i}" for i in range(num_pods)]
+
+    # Pre-compute arrays for vectorized lookups
+    n = len(records)
+    arrivals = np.empty(n)
+    ends = np.empty(n)
+    pods = np.empty(n, dtype=int)
+    # Store phases info: for each record, list of (type, start, end)
+    all_phases = []
+
+    for i, r in enumerate(records):
+        arrivals[i] = r.arrival_time
+        ends[i] = r.end_time
+        pods[i] = r.pod_id
+        all_phases.append(r.phases)
+
+    t_max = float(np.max(ends))
+    time_steps = np.linspace(0, t_max, num_frames)
+
+    # Pre-compute total completed count at each time step
+    total_count = len(records)
+
+    # Build frames
+    frames = []
+    y_max = 0  # track max bar height for consistent y-axis
+
+    for fi, t in enumerate(time_steps):
+        # Vectorized: find active records at time t
+        active_mask = (arrivals <= t) & (ends > t)
+        active_indices = np.where(active_mask)[0]
+
+        cap_wait_counts = [0] * num_pods
+        cfs_wait_counts = [0] * num_pods
+        cpu_counts = [0] * num_pods
+        io_counts = [0] * num_pods
+
+        for idx in active_indices:
+            pid = pods[idx]
+            if pid >= num_pods:
+                continue
+            # Determine phase at time t
+            for ptype, ps, pe in all_phases[idx]:
+                if ps <= t < pe:
+                    if ptype == "wait":
+                        cap_wait_counts[pid] += 1
+                    elif ptype == "cfs_wait":
+                        cfs_wait_counts[pid] += 1
+                    elif ptype == "cpu":
+                        cpu_counts[pid] += 1
+                    elif ptype == "io":
+                        io_counts[pid] += 1
+                    break
+
+        completed = int(np.sum(ends <= t))
+        in_flight = int(np.sum(active_mask))
+        mean_lat = 0.0
+        if completed > 0:
+            completed_mask = ends <= t
+            completed_times = ends[completed_mask] - arrivals[completed_mask]
+            mean_lat = float(np.mean(completed_times))
+
+        max_stack = max(
+            (cw + fw + c + io)
+            for cw, fw, c, io in zip(cap_wait_counts, cfs_wait_counts,
+                                     cpu_counts, io_counts)
+        ) if num_pods > 0 else 0
+        if max_stack > y_max:
+            y_max = max_stack
+
+        annotation_text = (
+            f"t = {t:.0f}ms | "
+            f"Completed: {completed} | "
+            f"In-flight: {in_flight} | "
+            f"Mean latency: {mean_lat:.0f}ms"
+        )
+
+        frame = go.Frame(
+            data=[
+                go.Bar(name="CPU", x=pod_labels, y=cpu_counts,
+                       marker_color="#2980b9"),
+                go.Bar(name="IO (no core held)", x=pod_labels, y=io_counts,
+                       marker_color="#95a5a6"),
+                go.Bar(name="Wait (cap)", x=pod_labels, y=cap_wait_counts,
+                       marker_color="#f39c12"),
+                go.Bar(name="Wait (CFS)", x=pod_labels, y=cfs_wait_counts,
+                       marker_color="#e74c3c"),
+            ],
+            name=str(fi),
+            layout=go.Layout(
+                annotations=[dict(
+                    text=annotation_text,
+                    xref="paper", yref="paper",
+                    x=0.5, y=1.12, showarrow=False,
+                    font=dict(size=12),
+                )],
+            ),
+        )
+        frames.append(frame)
+
+    # Initial state = first frame
+    first = frames[0] if frames else None
+    fig = go.Figure(
+        data=first.data if first else [],
+        frames=frames,
+    )
+
+    # Capacity line
+    fig.add_hline(
+        y=config.effective_workers, line_dash="dash",
+        line_color="black", opacity=0.5,
+        annotation_text=f"caps={config.effective_workers}",
+    )
+
+    # Slider steps
+    slider_steps = []
+    for fi, t in enumerate(time_steps):
+        slider_steps.append(dict(
+            args=[[str(fi)], {"frame": {"duration": 0, "redraw": True},
+                              "mode": "immediate"}],
+            label=f"{t:.0f}",
+            method="animate",
+        ))
+
+    fig.update_layout(
+        barmode="stack",
+        yaxis_title="Requests",
+        yaxis_range=[0, max(y_max * 1.2, config.effective_workers * 1.5)],
+        height=480,
+        legend=dict(orientation="h", yanchor="bottom", y=1.15),
+        margin=dict(t=80, b=80),
+        annotations=[dict(
+            text=frames[0].layout.annotations[0].text if frames else "",
+            xref="paper", yref="paper",
+            x=0.5, y=1.12, showarrow=False,
+            font=dict(size=12),
+        )] if frames else [],
+        updatemenus=[dict(
+            type="buttons",
+            showactive=True,
+            x=0.05, y=-0.15,
+            xanchor="left", yanchor="top",
+            buttons=[
+                dict(
+                    label="\u25b6 Play",
+                    method="animate",
+                    args=[None, {
+                        "frame": {"duration": 80, "redraw": True},
+                        "fromcurrent": True,
+                        "transition": {"duration": 0},
+                    }],
+                    args2=[[None], {
+                        "frame": {"duration": 0, "redraw": False},
+                        "mode": "immediate",
+                        "transition": {"duration": 0},
+                    }],
+                ),
+            ],
+        )],
+        sliders=[dict(
+            active=0,
+            steps=slider_steps,
+            x=0.15, len=0.8,
+            xanchor="left",
+            y=-0.15, yanchor="top",
+            currentvalue=dict(
+                prefix="t = ",
+                suffix=" ms",
+                visible=True,
+                xanchor="center",
+            ),
+            transition=dict(duration=0),
+        )],
+    )
+
     return fig
